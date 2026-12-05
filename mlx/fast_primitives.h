@@ -382,6 +382,87 @@ class ScaledDotProductAttentionVJP : public Custom {
   int window_size_;
 };
 
+class BlockSparseAttention : public Custom {
+ public:
+  BlockSparseAttention(
+      Stream stream,
+      std::function<std::vector<array>(std::vector<array>)> fallback,
+      float scale,
+      int q_block_size,
+      int kv_block_size,
+      bool has_block_counts,
+      bool has_kv_block_lengths,
+      bool do_causal,
+      bool has_arr_mask,
+      bool has_sinks,
+      int window_size,
+      bool force_fused)
+      : Custom(stream, std::move(fallback)),
+        scale_(scale),
+        q_block_size_(q_block_size),
+        kv_block_size_(kv_block_size),
+        has_block_counts_(has_block_counts),
+        has_kv_block_lengths_(has_kv_block_lengths),
+        do_causal_(do_causal),
+        has_arr_mask_(has_arr_mask),
+        has_sinks_(has_sinks),
+        window_size_(window_size),
+        force_fused_(force_fused) {}
+
+  static bool use_fallback(
+      const array& q,
+      const array& k,
+      const array& v,
+      int q_block_size,
+      int kv_block_size,
+      bool do_causal,
+      bool has_arr_mask,
+      bool has_sinks,
+      int window_size,
+      bool is_training,
+      bool force_fused,
+      Stream s);
+
+  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override {
+    throw std::runtime_error("NYI");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override;
+
+  bool is_equivalent(const Primitive& other) const override;
+
+  DEFINE_NAME(BlockSparseAttention);
+  DEFINE_INPUT_OUTPUT_SHAPE()
+  auto state() const {
+    return std::make_tuple(
+        nullptr,
+        scale_,
+        q_block_size_,
+        kv_block_size_,
+        has_block_counts_,
+        has_kv_block_lengths_,
+        do_causal_,
+        has_arr_mask_,
+        has_sinks_,
+        window_size_,
+        force_fused_);
+  }
+
+ private:
+  float scale_;
+  int q_block_size_;
+  int kv_block_size_;
+  bool has_block_counts_;
+  bool has_kv_block_lengths_;
+  bool do_causal_;
+  bool has_arr_mask_;
+  bool has_sinks_;
+  int window_size_;
+  bool force_fused_;
+};
+
 class ConvertFP8 : public Primitive {
  public:
   explicit ConvertFP8(Stream stream, bool to_fp8)

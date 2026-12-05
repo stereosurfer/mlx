@@ -1087,6 +1087,479 @@ bool ScaledDotProductAttentionVJP::is_equivalent(const Primitive& other) const {
       has_sinks_ == a_other.has_sinks_ && window_size_ == a_other.window_size_;
 }
 
+bool BlockSparseAttention::is_equivalent(const Primitive& other) const {
+  const BlockSparseAttention& a_other =
+      static_cast<const BlockSparseAttention&>(other);
+  return scale_ == a_other.scale_ && q_block_size_ == a_other.q_block_size_ &&
+      kv_block_size_ == a_other.kv_block_size_ &&
+      has_block_counts_ == a_other.has_block_counts_ &&
+      has_kv_block_lengths_ == a_other.has_kv_block_lengths_ &&
+      do_causal_ == a_other.do_causal_ &&
+      has_arr_mask_ == a_other.has_arr_mask_ &&
+      has_sinks_ == a_other.has_sinks_ &&
+      window_size_ == a_other.window_size_ &&
+      force_fused_ == a_other.force_fused_;
+}
+
+array block_sparse_attention(
+    const array& queries,
+    const array& keys,
+    const array& values,
+    const array& block_indices,
+    const float scale,
+    int q_block_size /* = 64 */,
+    int kv_block_size /* = 64 */,
+    const std::optional<array>& block_counts /* = std::nullopt */,
+    const std::optional<array>& kv_block_lengths /* = std::nullopt */,
+    int window_size /* = -1 */,
+    const std::string& mask_mode /* = "" */,
+    std::optional<array> mask_arr /* = std::nullopt */,
+    const std::optional<array>& sinks /* = std::nullopt */,
+    bool force_fused /* = false */,
+    StreamOrDevice s /* = {} */) {
+  for (const auto& tensor : {queries, keys, values}) {
+    if (tensor.ndim() != 4) {
+      std::ostringstream msg;
+      msg << "[block_sparse_attention] input with shape " << tensor.shape()
+          << " expected to be rank 4.";
+      throw std::invalid_argument(msg.str());
+    }
+  }
+  if (q_block_size <= 0 || q_block_size % 32 != 0) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] Invalid q_block_size " << q_block_size
+        << ". Must be a positive multiple of 32.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (kv_block_size <= 0 || kv_block_size % 32 != 0) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] Invalid kv_block_size " << kv_block_size
+        << ". Must be a positive multiple of 32.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (window_size == 0 || window_size < -1) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] Invalid window_size " << window_size
+        << ". window_size must be positive or -1 for no window.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (mask_mode != "" && mask_mode != "causal" && mask_mode != "array") {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] Invalid mask_mode " << mask_mode
+        << ". mask_mode must be 'causal', 'array' or ''.";
+    throw std::invalid_argument(msg.str());
+  }
+
+  bool do_causal = false;
+  bool has_arr_mask = false;
+  if (mask_mode == "causal") {
+    do_causal = true;
+    if (mask_arr) {
+      throw std::invalid_argument(
+          "[block_sparse_attention] Invalid mask_arr for mask_mode 'causal'. "
+          "No array mask should be passed.");
+    }
+  } else if (mask_arr) {
+    has_arr_mask = true;
+  }
+
+  if (has_arr_mask && mask_arr->ndim() > 4) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] the mask with shape " << mask_arr->shape()
+        << " expected to have at most rank 4.";
+    throw std::invalid_argument(msg.str());
+  }
+
+  const int B = queries.shape(0);
+  const int n_q_heads = queries.shape(1);
+  const int qL = queries.shape(2);
+  const int kL = keys.shape(2);
+  const int n_kv_heads = keys.shape(1);
+  for (const auto& tensor : {keys, values}) {
+    if (tensor.shape(0) != B) {
+      std::ostringstream msg;
+      msg << "[block_sparse_attention] mismatching batch dimension for input "
+             "with shape "
+          << tensor.shape() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+  }
+  if (queries.shape(-1) != keys.shape(-1)) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] query, keys expected to have matching "
+           "last dimension; found query shape "
+        << queries.shape() << " for keys shape " << keys.shape() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if (keys.shape(1) != values.shape(1) || keys.shape(2) != values.shape(2)) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] keys and values must have matching "
+           "heads and sequence length; found keys "
+        << keys.shape() << " and values " << values.shape() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if (n_q_heads % n_kv_heads != 0) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] n_heads must be a multiple of n_kv_heads, "
+           "found n_heads "
+        << n_q_heads << " for n_kv_heads " << n_kv_heads << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
+  auto final_type = result_type(queries, keys, values);
+  if (!issubdtype(final_type, floating)) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] Received unsupported type " << final_type
+        << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
+  const int NQ_blk = (qL + q_block_size - 1) / q_block_size;
+  if (!issubdtype(block_indices.dtype(), integer)) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] block_indices must have integer dtype, "
+           "got "
+        << block_indices.dtype() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if (block_indices.ndim() != 4) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] block_indices expected rank 4 "
+           "[B_m, H_m, NQ_blk, K_max], got shape "
+        << block_indices.shape() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if ((block_indices.shape(0) != 1 && block_indices.shape(0) != B) ||
+      (block_indices.shape(1) != 1 && block_indices.shape(1) != n_kv_heads &&
+       block_indices.shape(1) != n_q_heads) ||
+      block_indices.shape(2) != NQ_blk) {
+    std::ostringstream msg;
+    msg << "[block_sparse_attention] block_indices with shape "
+        << block_indices.shape() << " incompatible with B=" << B
+        << ", n_q_heads=" << n_q_heads << ", n_kv_heads=" << n_kv_heads
+        << ", NQ_blk=" << NQ_blk << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
+  bool has_block_counts = block_counts.has_value();
+  if (has_block_counts) {
+    if (!issubdtype(block_counts->dtype(), integer)) {
+      std::ostringstream msg;
+      msg << "[block_sparse_attention] block_counts must have integer dtype, "
+             "got "
+          << block_counts->dtype() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    if (block_counts->ndim() != 3 ||
+        (block_counts->shape(0) != 1 && block_counts->shape(0) != B) ||
+        (block_counts->shape(1) != 1 && block_counts->shape(1) != n_kv_heads &&
+         block_counts->shape(1) != n_q_heads) ||
+        block_counts->shape(2) != NQ_blk) {
+      std::ostringstream msg;
+      msg << "[block_sparse_attention] block_counts with shape "
+          << block_counts->shape() << " incompatible with B=" << B
+          << ", n_q_heads=" << n_q_heads << ", n_kv_heads=" << n_kv_heads
+          << ", NQ_blk=" << NQ_blk << ".";
+      throw std::invalid_argument(msg.str());
+    }
+  }
+
+  const int NK_blk = (kL + kv_block_size - 1) / kv_block_size;
+  bool has_kv_block_lengths = kv_block_lengths.has_value();
+  if (has_kv_block_lengths) {
+    if (!issubdtype(kv_block_lengths->dtype(), integer)) {
+      std::ostringstream msg;
+      msg << "[block_sparse_attention] kv_block_lengths must have integer "
+             "dtype, got "
+          << kv_block_lengths->dtype() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    if (kv_block_lengths->ndim() != 1 || kv_block_lengths->shape(0) != NK_blk) {
+      std::ostringstream msg;
+      msg << "[block_sparse_attention] kv_block_lengths expected shape ["
+          << NK_blk << "], got " << kv_block_lengths->shape() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+  }
+
+  bool has_sinks = sinks.has_value();
+  auto stream = to_stream(s);
+  auto q = astype(queries, final_type, stream);
+  auto k = astype(keys, final_type, stream);
+  auto v = astype(values, final_type, stream);
+  auto idx = astype(block_indices, int32, stream);
+
+  std::vector<array> inputs = {q, k, v, idx};
+  if (has_block_counts) {
+    inputs.push_back(astype(*block_counts, int32, stream));
+  }
+  if (has_kv_block_lengths) {
+    inputs.push_back(astype(*kv_block_lengths, int32, stream));
+  }
+  if (has_arr_mask) {
+    bool is_bool_mask = mask_arr->dtype() == bool_;
+    if (promote_types(mask_arr->dtype(), final_type) != final_type) {
+      std::ostringstream msg;
+      msg << "[block_sparse_attention] Mask type must promote to output type "
+          << final_type << ".";
+      throw std::invalid_argument(msg.str());
+    } else if (!is_bool_mask) {
+      mask_arr = astype(*mask_arr, final_type, stream);
+    }
+    auto mask_shape = queries.shape();
+    mask_shape.back() = keys.shape(-2);
+    inputs.push_back(broadcast_to(*mask_arr, mask_shape, stream));
+  }
+  if (has_sinks) {
+    if (promote_types(sinks->dtype(), final_type) != final_type) {
+      std::ostringstream msg;
+      msg << "[block_sparse_attention] Type of sinks must promote to output "
+             "type "
+          << final_type << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    if (sinks->ndim() != 1 || sinks->shape(0) != n_q_heads) {
+      std::ostringstream msg;
+      msg << "[block_sparse_attention] Received invalid shape for sinks "
+          << sinks->shape() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    inputs.push_back(astype(*sinks, final_type, stream));
+  }
+
+  auto fallback = [scale,
+                   q_block_size,
+                   kv_block_size,
+                   n_q_heads,
+                   n_kv_heads,
+                   has_block_counts,
+                   has_kv_block_lengths,
+                   do_causal,
+                   window_size,
+                   has_arr_mask,
+                   has_sinks,
+                   stream](const std::vector<array>& ins) {
+    const auto& q_in = ins[0];
+    const auto& k_in = ins[1];
+    const auto& v_in = ins[2];
+    const auto& idx_in = ins[3];
+    const int b = q_in.shape(0);
+    const int ql = q_in.shape(2);
+    const int kl = k_in.shape(2);
+    const int dv = v_in.shape(3);
+    if (ql == 0 || kl == 0) {
+      return std::vector<array>{
+          zeros({b, n_q_heads, ql, dv}, q_in.dtype(), stream)};
+    }
+    const int n_repeats = n_q_heads / n_kv_heads;
+    const int nq_blk = (ql + q_block_size - 1) / q_block_size;
+    const int nk_blk = (kl + kv_block_size - 1) / kv_block_size;
+    const int k_max = idx_in.shape(3);
+
+    auto expand_bh = [&](const array& arr) {
+      Shape tgt = arr.shape();
+      tgt[0] = b;
+      if (arr.shape(1) == 1) {
+        tgt[1] = n_q_heads;
+        return broadcast_to(arr, tgt, stream);
+      } else if (arr.shape(1) == n_kv_heads && n_repeats > 1) {
+        auto x = expand_dims(arr, 2, stream);
+        Shape bshp = x.shape();
+        bshp[0] = b;
+        bshp[2] = n_repeats;
+        x = broadcast_to(x, bshp, stream);
+        return flatten(x, 1, 2, stream);
+      }
+      return broadcast_to(arr, tgt, stream);
+    };
+
+    int arg_i = 4;
+    std::optional<array> cnt_exp;
+    if (has_block_counts) {
+      cnt_exp = expand_bh(ins[arg_i++]);
+    }
+    std::optional<array> kv_lens;
+    if (has_kv_block_lengths) {
+      kv_lens = ins[arg_i++];
+    }
+    std::optional<array> arr_mask;
+    if (has_arr_mask) {
+      arr_mask = ins[arg_i++];
+    }
+    std::optional<array> sinks_in;
+    if (has_sinks) {
+      sinks_in = ins[arg_i++];
+    }
+
+    array blk_mask = zeros({b, n_q_heads, nq_blk, nk_blk}, bool_, stream);
+    if (k_max > 0) {
+      auto idx_exp = expand_bh(idx_in);
+      auto valid_sel = logical_and(
+          greater_equal(idx_exp, array(0, int32), stream),
+          less(idx_exp, array(nk_blk, int32), stream),
+          stream);
+      if (cnt_exp) {
+        auto sel_pos = arange(0, k_max, int32, stream);
+        auto in_cnt = less(sel_pos, expand_dims(*cnt_exp, -1, stream), stream);
+        valid_sel = logical_and(valid_sel, in_cnt, stream);
+      }
+      // Route invalid entries to a discarded sentinel column at nk_blk.
+      auto safe_idx = where(valid_sel, idx_exp, array(nk_blk, int32), stream);
+      auto buf = zeros({b, n_q_heads, nq_blk, nk_blk + 1}, bool_, stream);
+      auto ones_bool = full(idx_exp.shape(), true, bool_, stream);
+      buf = put_along_axis(buf, safe_idx, ones_bool, -1, stream);
+      blk_mask =
+          slice(buf, {0, 0, 0, 0}, {b, n_q_heads, nq_blk, nk_blk}, stream);
+    }
+    if (cnt_exp) {
+      auto is_dense =
+          less(expand_dims(*cnt_exp, -1, stream), array(0, int32), stream);
+      blk_mask = logical_or(blk_mask, is_dense, stream);
+    }
+
+    // Expand block mask [B, H_q, NQ_blk, NK_blk] -> [B, H_q, qL, kL]
+    auto token_mask = expand_dims(blk_mask, {3, 5}, stream);
+    token_mask = broadcast_to(
+        token_mask,
+        {b, n_q_heads, nq_blk, q_block_size, nk_blk, kv_block_size},
+        stream);
+    token_mask = reshape(
+        token_mask,
+        {b, n_q_heads, nq_blk * q_block_size, nk_blk * kv_block_size},
+        stream);
+    token_mask =
+        slice(token_mask, {0, 0, 0, 0}, {b, n_q_heads, ql, kl}, stream);
+
+    if (kv_lens) {
+      auto pos =
+          expand_dims(arange(0, kv_block_size, int32, stream), 0, stream);
+      auto kv_m = less(pos, expand_dims(*kv_lens, 1, stream), stream);
+      kv_m = slice(
+          reshape(kv_m, {nk_blk * kv_block_size}, stream), {0}, {kl}, stream);
+      token_mask =
+          logical_and(token_mask, expand_dims(kv_m, {0, 1, 2}, stream), stream);
+    }
+
+    if (do_causal || window_size > 0) {
+      int offset = kl - ql;
+      auto q_idx = expand_dims(arange(offset, ql + offset, stream), 1, stream);
+      auto k_idx = expand_dims(arange(0, kl, stream), 0, stream);
+      if (window_size > 0) {
+        auto dist = abs(subtract(q_idx, k_idx, stream), stream);
+        auto win_m = less(dist, array(window_size, dist.dtype()), stream);
+        if (do_causal) {
+          win_m =
+              logical_and(win_m, greater_equal(q_idx, k_idx, stream), stream);
+        }
+        token_mask = logical_and(token_mask, win_m, stream);
+      } else {
+        token_mask = logical_and(
+            token_mask, greater_equal(q_idx, k_idx, stream), stream);
+      }
+    }
+
+    auto q_scaled = multiply(array(scale, q_in.dtype()), q_in, stream);
+    auto k_op = k_in;
+    auto v_op = v_in;
+    if (n_repeats > 1) {
+      q_scaled = unflatten(q_scaled, 1, {n_kv_heads, n_repeats}, stream);
+      k_op = expand_dims(k_op, 2, stream);
+      v_op = expand_dims(v_op, 2, stream);
+      token_mask = unflatten(token_mask, 1, {n_kv_heads, n_repeats}, stream);
+    }
+
+    auto scores = matmul(q_scaled, swapaxes(k_op, -1, -2, stream), stream);
+    std::optional<array> has_visible_key;
+
+    if (arr_mask) {
+      auto am = *arr_mask;
+      if (n_repeats > 1 && am.ndim() >= 3) {
+        if (am.shape(-3) == 1) {
+          am = expand_dims(am, -3, stream);
+        } else {
+          am = unflatten(am, -3, {n_kv_heads, n_repeats}, stream);
+        }
+      }
+      if (am.dtype() == bool_) {
+        token_mask = logical_and(token_mask, am, stream);
+      } else {
+        scores = add(scores, am, stream);
+      }
+    }
+
+    if (!has_sinks) {
+      has_visible_key = any(token_mask, -1, true, stream);
+    }
+    scores = where(
+        token_mask,
+        scores,
+        array(finfo(scores.dtype()).min, scores.dtype()),
+        stream);
+
+    if (sinks_in) {
+      auto sk = expand_dims(*sinks_in, {0, 2, 3}, stream);
+      if (scores.ndim() == 5) {
+        sk = unflatten(sk, 1, {n_kv_heads, n_repeats}, stream);
+      }
+      auto bsx_shape = scores.shape();
+      bsx_shape.back() = 1;
+      scores = concatenate(
+          {broadcast_to(sk, bsx_shape, stream), scores}, -1, stream);
+    }
+
+    scores = softmax(scores, std::vector<int>{-1}, true, stream);
+    scores = nan_to_num(scores, 0.0f, std::nullopt, std::nullopt, stream);
+    if (has_visible_key) {
+      scores =
+          where(*has_visible_key, scores, array(0, scores.dtype()), stream);
+    }
+    if (sinks_in) {
+      auto start = Shape(scores.ndim(), 0);
+      start.back() = 1;
+      auto stop = scores.shape();
+      scores = slice(scores, std::move(start), std::move(stop), stream);
+    }
+    auto out = matmul(scores, v_op, stream);
+    if (n_repeats > 1) {
+      out = flatten(out, 1, 2, stream);
+    }
+    return std::vector<array>{out};
+  };
+
+  bool is_training = detail::in_grad_tracing();
+  if (!BlockSparseAttention::use_fallback(
+          q,
+          k,
+          v,
+          q_block_size,
+          kv_block_size,
+          do_causal,
+          has_arr_mask,
+          has_sinks,
+          window_size,
+          is_training,
+          force_fused,
+          stream)) {
+    Shape out_shape{B, n_q_heads, qL, values.shape(-1)};
+    auto primitive = std::make_shared<BlockSparseAttention>(
+        stream,
+        fallback,
+        scale,
+        q_block_size,
+        kv_block_size,
+        has_block_counts,
+        has_kv_block_lengths,
+        do_causal,
+        has_arr_mask,
+        has_sinks,
+        window_size,
+        force_fused);
+    return array(
+        std::move(out_shape), final_type, primitive, std::move(inputs));
+  }
+  return fallback(std::move(inputs))[0];
+}
+
 std::vector<array> gated_delta_update(
     const array& queries,
     const array& keys,

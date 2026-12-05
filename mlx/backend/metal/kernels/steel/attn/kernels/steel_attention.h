@@ -17,6 +17,9 @@ constant bool has_sinks [[function_constant(302)]];
 constant bool save_lse [[function_constant(303)]];
 constant int window_size [[function_constant(304)]];
 constant bool has_window = window_size > 0;
+constant bool has_block_sparse [[function_constant(305)]];
+constant bool has_block_counts [[function_constant(306)]];
+constant bool has_kv_block_lengths [[function_constant(307)]];
 
 // True if the key at position c is hidden from the query at position r
 METAL_FUNC bool window_masked(int r, int c) {
@@ -88,6 +91,10 @@ template <
     const device MaskType* mask [[buffer(6), function_constant(has_mask)]],
     const device T* sinks [[buffer(7), function_constant(has_sinks)]],
     device float* lse [[buffer(8), function_constant(save_lse)]],
+    const constant AttnBlockSparseParams* sparse_params [[buffer(9), function_constant(has_block_sparse)]],
+    const device int* block_indices [[buffer(10), function_constant(has_block_sparse)]],
+    const device int* block_counts [[buffer(11), function_constant(has_block_counts)]],
+    const device int* kv_block_lengths [[buffer(12), function_constant(has_kv_block_lengths)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -157,8 +164,10 @@ template <
     kb_start = k_min / BK;
 
     // Move the K and V pointers to the first key block
-    K += kb_start * BK * params->K_strides[2];
-    V += kb_start * BK * params->V_strides[2];
+    if (!has_block_sparse) {
+      K += kb_start * BK * params->K_strides[2];
+      V += kb_start * BK * params->V_strides[2];
+    }
 
     // All queries in the block [q_min, q_max) attend to
     // keys [common_k_min, common_k_max)
@@ -331,262 +340,362 @@ template <
     }
   }
 
+  const device T* K_base = K;
+  const device T* V_base = V;
+  int nsel = 0;
+  int sub_k = 1;
+  bool is_dense_q = false;
+  int64_t idx_base = 0;
+  if (has_block_sparse) {
+    const int qb = (int(tid.x) * BQ) / sparse_params->q_block_size;
+    const int idx_h = int(tid.y) / sparse_params->idx_head_div;
+    sub_k = sparse_params->kv_block_size / BK;
+    idx_base = int64_t(tid.z) * sparse_params->idx_strides[0] +
+        int64_t(idx_h) * sparse_params->idx_strides[1] +
+        int64_t(qb) * sparse_params->idx_strides[2];
+    int raw_nsel = sparse_params->k_max;
+    if (has_block_counts) {
+      const int cnt_h = int(tid.y) / sparse_params->cnt_head_div;
+      raw_nsel = block_counts
+          [int64_t(tid.z) * sparse_params->cnt_strides[0] +
+           int64_t(cnt_h) * sparse_params->cnt_strides[1] + qb];
+    }
+    is_dense_q = has_block_counts && (raw_nsel < 0);
+    nsel = is_dense_q ? sparse_params->NK_blk
+                      : min(max(raw_nsel, 0), sparse_params->k_max);
+  }
+
   // Loop over KV seq length
-  for (int kb = kb_start; kb < kb_lim; kb++) {
-    // Load K block and apply scale
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!align_K && kb == (params->NK_aligned)) {
-      loader_k.load_safe(short2(BD, params->kL_rem));
-    } else {
-      loader_k.load_unsafe();
-    }
-
-    // Do S = Q @ K.T
-    Stile.clear();
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    STEEL_PRAGMA_UNROLL
-    for (short dd = 0; dd < TDh; dd++) {
-      simdgroup_barrier(mem_flags::mem_none);
-
-      if constexpr (!q_in_registers) {
-        Qtile.template load<T, 1, 1, LDQ_tgp, 1>(
-            &Qs[Qs_offset + dd * Qs_tile_stride]);
+  const int outer_end = has_block_sparse ? nsel : 1;
+  for (int sel = 0; sel < outer_end; ++sel) {
+    int inner_start = kb_start;
+    int inner_end = kb_lim;
+    int kt_inner_start = 0;
+    int kt_valid_k = BK;
+    if (has_block_sparse) {
+      const int kt = is_dense_q ? sel : block_indices[idx_base + sel];
+      if (kt < 0 || kt >= sparse_params->NK_blk) {
+        continue;
       }
-      Ktile.template load<T, 1, 1, LDK_tgp, 1>(
-          &Ks[Ks_offset + dd * Ks_tile_stride]);
-
-      simdgroup_barrier(mem_flags::mem_none);
-
-      if constexpr (!q_in_registers) {
-        tile_matmad(Stile, Qtile, Ktile, Stile);
+      kt_inner_start = kt * sub_k;
+      inner_start = kt_inner_start;
+      inner_end = min(inner_start + sub_k, params->NK);
+      if (has_kv_block_lengths) {
+        kt_valid_k =
+            clamp(kv_block_lengths[kt], 0, sparse_params->kv_block_size);
+        if (kt_valid_k <= 0) {
+          continue;
+        }
+        inner_end = min(inner_end, inner_start + (kt_valid_k + BK - 1) / BK);
+      }
+      if (do_causal) {
+        inner_end = min(inner_end, kb_lim);
+      }
+      if (has_window) {
+        inner_start = max(inner_start, kb_start);
+        inner_end = min(inner_end, kb_lim);
+      }
+      if (inner_start >= inner_end) {
+        continue;
+      }
+      loader_k.seek(
+          K_base +
+          ulong(inner_start) * ulong(BK) * ulong(params->K_strides[2]));
+      loader_v.seek(
+          V_base +
+          ulong(inner_start) * ulong(BK) * ulong(params->V_strides[2]));
+    }
+    for (int kb = inner_start; kb < inner_end; kb++) {
+      const int is_last_k = (kb == (params->NK_aligned));
+      const short cur_k_rem = has_kv_block_lengths
+          ? short(
+                min((!align_K && is_last_k) ? int(params->kL_rem) : BK,
+                    kt_valid_k - (kb - kt_inner_start) * BK))
+          : short(params->kL_rem);
+      const bool mask_k_tail =
+          (!align_K && is_last_k) || (has_kv_block_lengths && cur_k_rem < BK);
+      // Load K block and apply scale
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!align_K && is_last_k) {
+        loader_k.load_safe(short2(BD, params->kL_rem));
       } else {
-        tile_matmad(Stile, Qtiles[dd], Ktile, Stile);
+        loader_k.load_unsafe();
       }
-    }
 
-    if constexpr (WN == 2) {
-      constexpr int s_xchg_stride = decltype(Stile)::kElemsPerTile * 32;
-      constexpr int s_xchg_size = WM * WN * s_xchg_stride;
-      static_assert(
-          s_xchg_size * sizeof(AccumType) <= tgp_mem_s * sizeof(T),
-          "The score exchange must fit in KV_smem");
+      // Do S = Q @ K.T
+      Stile.clear();
 
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      threadgroup AccumType* s_xchg =
-          reinterpret_cast<threadgroup AccumType*>(KV_smem);
-      threadgroup AccumType* slot =
-          s_xchg + (row_group * WN + d_half) * s_xchg_stride;
-      const short base = short(simd_lane_id) * decltype(Stile)::kElemsPerTile;
 
       STEEL_PRAGMA_UNROLL
-      for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
-        slot[base + ii] = Stile.elems()[ii];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (short dd = 0; dd < TDh; dd++) {
+        simdgroup_barrier(mem_flags::mem_none);
 
-      const threadgroup AccumType* peer =
-          s_xchg + (row_group * WN + 1 - d_half) * s_xchg_stride;
-      STEEL_PRAGMA_UNROLL
-      for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
-        Stile.elems()[ii] += peer[base + ii];
-      }
-    }
+        if constexpr (!q_in_registers) {
+          Qtile.template load<T, 1, 1, LDQ_tgp, 1>(
+              &Qs[Qs_offset + dd * Qs_tile_stride]);
+        }
+        Ktile.template load<T, 1, 1, LDK_tgp, 1>(
+            &Ks[Ks_offset + dd * Ks_tile_stride]);
 
-    // Apply scale in float32
-    STEEL_PRAGMA_UNROLL
-    for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
-      Stile.elems()[ii] *= scale;
-    }
+        simdgroup_barrier(mem_flags::mem_none);
 
-    // Mask out length sequence
-    if (!align_K && kb == (params->NK_aligned)) {
-      using stile_t = decltype(Stile);
-      using selem_t = typename stile_t::elem_type;
-      constexpr auto neg_inf = Limits<selem_t>::finite_min;
-
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < stile_t::kTileRows; i++) {
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < stile_t::kTileCols; j++) {
-          short col_pos = sn + (j * stile_t::kFragCols);
-          STEEL_PRAGMA_UNROLL
-          for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
-            if ((col_pos + jj) >= params->kL_rem) {
-              Stile.frag_at(i, j)[jj] = neg_inf;
-            }
-          }
+        if constexpr (!q_in_registers) {
+          tile_matmad(Stile, Qtile, Ktile, Stile);
+        } else {
+          tile_matmad(Stile, Qtiles[dd], Ktile, Stile);
         }
       }
-    }
 
-    // Mask out if causal or at the window edge
-    const bool is_causal_masked = do_causal && (kb >= kb_min_causal);
-    const bool is_win_lo_masked = has_window && (kb < kb_win_lo);
-    const bool is_win_hi_masked = has_window && !do_causal && (kb >= kb_win_hi);
+      if constexpr (WN == 2) {
+        constexpr int s_xchg_stride = decltype(Stile)::kElemsPerTile * 32;
+        constexpr int s_xchg_size = WM * WN * s_xchg_stride;
+        static_assert(
+            s_xchg_size * sizeof(AccumType) <= tgp_mem_s * sizeof(T),
+            "The score exchange must fit in KV_smem");
 
-    if (is_causal_masked || is_win_lo_masked || is_win_hi_masked) {
-      using stile_t = decltype(Stile);
-      using selem_t = typename stile_t::elem_type;
-      constexpr auto neg_inf = Limits<selem_t>::finite_min;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup AccumType* s_xchg =
+            reinterpret_cast<threadgroup AccumType*>(KV_smem);
+        threadgroup AccumType* slot =
+            s_xchg + (row_group * WN + d_half) * s_xchg_stride;
+        const short base = short(simd_lane_id) * decltype(Stile)::kElemsPerTile;
 
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < stile_t::kTileRows; i++) {
-        const int row_pos =
-            tid.x * BQ + params->qL_off + tm + sm + (i * stile_t::kFragRows);
         STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < stile_t::kTileCols; j++) {
-          const int col_pos = kb * BK + sn + (j * stile_t::kFragCols);
+        for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
+          slot[base + ii] = Stile.elems()[ii];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const threadgroup AccumType* peer =
+            s_xchg + (row_group * WN + 1 - d_half) * s_xchg_stride;
+        STEEL_PRAGMA_UNROLL
+        for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
+          Stile.elems()[ii] += peer[base + ii];
+        }
+      }
+
+      // Apply scale in float32
+      STEEL_PRAGMA_UNROLL
+      for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
+        Stile.elems()[ii] *= scale;
+      }
+
+      // Mask out length sequence
+      if (mask_k_tail) {
+        using stile_t = decltype(Stile);
+        using selem_t = typename stile_t::elem_type;
+        constexpr auto neg_inf = Limits<selem_t>::finite_min;
+
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < stile_t::kTileRows; i++) {
           STEEL_PRAGMA_UNROLL
-          for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
-            if (has_window) {
-              if (window_masked(row_pos, (col_pos + jj))) {
-                Stile.frag_at(i, j)[jj] = neg_inf;
-              }
-            } else if (do_causal) {
-              if (row_pos < (col_pos + jj)) {
+          for (short j = 0; j < stile_t::kTileCols; j++) {
+            short col_pos = sn + (j * stile_t::kFragCols);
+            STEEL_PRAGMA_UNROLL
+            for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
+              if ((col_pos + jj) >= cur_k_rem) {
                 Stile.frag_at(i, j)[jj] = neg_inf;
               }
             }
           }
         }
       }
-    }
 
-    // Other masking as needed
-    if (has_mask) {
-      using stile_t = decltype(Stile);
-      using selem_t = typename stile_t::elem_type;
-      constexpr auto neg_inf = Limits<selem_t>::finite_min;
+      // Mask out if causal or at the window edge
+      const bool is_causal_masked = do_causal && (kb >= kb_min_causal);
+      const bool is_win_lo_masked = has_window && (kb < kb_win_lo);
+      const bool is_win_hi_masked =
+          has_window && !do_causal && (kb >= kb_win_hi);
 
-      constexpr bool is_bool = is_same_v<MaskType, bool>;
-      using melem_t = typename metal::conditional_t<is_bool, bool, selem_t>;
+      if (is_causal_masked || is_win_lo_masked || is_win_hi_masked) {
+        using stile_t = decltype(Stile);
+        using selem_t = typename stile_t::elem_type;
+        constexpr auto neg_inf = Limits<selem_t>::finite_min;
 
-      using MMAFrag_mask_t = BaseMMAFrag<melem_t, kFragSize, kFragSize>;
-      using frag_t = typename MMAFrag_mask_t::frag_type;
-
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < stile_t::kTileRows; i++) {
-        const int row_pos = tid.x * BQ + tm + sm + (i * stile_t::kFragRows);
         STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < stile_t::kTileCols; j++) {
-          const int col_pos = kb * BK + sn + (j * stile_t::kFragCols);
-
-          frag_t mfrag;
-
-          MMAFrag_mask_t::load_safe(
-              mfrag,
-              mask,
-              int64_t(mask_params->M_strides[2]),
-              Int<1>{},
-              params->qL,
-              params->kL,
-              row_pos,
-              col_pos);
-
+        for (short i = 0; i < stile_t::kTileRows; i++) {
+          const int row_pos =
+              tid.x * BQ + params->qL_off + tm + sm + (i * stile_t::kFragRows);
           STEEL_PRAGMA_UNROLL
-          for (short jj = 0; jj < stile_t::MMAFrag_t::kElemsPerFrag; jj++) {
-            if constexpr (is_bool) {
-              Stile.frag_at(i, j)[jj] =
-                  mfrag[jj] ? Stile.frag_at(i, j)[jj] : neg_inf;
-            } else {
-              Stile.frag_at(i, j)[jj] += M_LOG2E_F * selem_t(mfrag[jj]);
+          for (short j = 0; j < stile_t::kTileCols; j++) {
+            const int col_pos = kb * BK + sn + (j * stile_t::kFragCols);
+            STEEL_PRAGMA_UNROLL
+            for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
+              if (has_window) {
+                if (window_masked(row_pos, (col_pos + jj))) {
+                  Stile.frag_at(i, j)[jj] = neg_inf;
+                }
+              } else if (do_causal) {
+                if (row_pos < (col_pos + jj)) {
+                  Stile.frag_at(i, j)[jj] = neg_inf;
+                }
+              }
             }
           }
         }
       }
-    }
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+      // Other masking as needed
+      if (has_mask) {
+        using stile_t = decltype(Stile);
+        using selem_t = typename stile_t::elem_type;
+        constexpr auto neg_inf = Limits<selem_t>::finite_min;
 
-    // Load V blocks
-    if (!align_K && kb == (params->NK_aligned)) {
-      loader_v.load_safe(short2(BV, params->kL_rem));
-    } else {
-      loader_v.load_unsafe();
-    }
+        constexpr bool is_bool = is_same_v<MaskType, bool>;
+        using melem_t = typename metal::conditional_t<is_bool, bool, selem_t>;
 
-    // Do softmax
+        using MMAFrag_mask_t = BaseMMAFrag<melem_t, kFragSize, kFragSize>;
+        using frag_t = typename MMAFrag_mask_t::frag_type;
 
-    // Temp variables
-    AccumType new_max[kRowsPT];
-    AccumType factor[kRowsPT];
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kRowsPT; ++i) {
-      new_max[i] = max_score[i];
-    }
-
-    // Row max
-    Stile.template row_reduce<MaxOp>(new_max);
-
-    // exp(Si - rowmax(Si))
-    Stile.template row_bin_op<ExpSubOp>(new_max);
-
-    // Factor exp(rowmax(Si) - rowmax(Si-1))
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kRowsPT; ++i) {
-      factor[i] = fast::exp2(max_score[i] - new_max[i]);
-    }
-
-    // Save max for next iteration
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kRowsPT; ++i) {
-      max_score[i] = new_max[i];
-    }
-
-    // Row Sum
-    AccumType sum_score_tmp[kRowsPT] = {0};
-    Stile.template row_reduce<SumOp>(sum_score_tmp);
-
-    // Update norm
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kRowsPT; ++i) {
-      sum_score[i] = sum_score[i] * factor[i] + sum_score_tmp[i];
-    }
-
-    // Update O
-    Otile.template row_bin_op<MulOp>(factor);
-
-    // Load V into registers
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    STEEL_PRAGMA_UNROLL
-    for (short iq = 0; iq < TQ; iq++) {
-      STEEL_PRAGMA_UNROLL
-      for (short id = 0; id < TVh; id++) {
         STEEL_PRAGMA_UNROLL
-        for (short ik = 0; ik < TK; ik++) {
-          if constexpr (BD >= 128) {
-            simdgroup_barrier(mem_flags::mem_none);
+        for (short i = 0; i < stile_t::kTileRows; i++) {
+          const int row_pos = tid.x * BQ + tm + sm + (i * stile_t::kFragRows);
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < stile_t::kTileCols; j++) {
+            const int col_pos = kb * BK + sn + (j * stile_t::kFragCols);
+
+            frag_t mfrag;
+
+            MMAFrag_mask_t::load_safe(
+                mfrag,
+                mask,
+                int64_t(mask_params->M_strides[2]),
+                Int<1>{},
+                params->qL,
+                params->kL,
+                row_pos,
+                col_pos);
+
+            STEEL_PRAGMA_UNROLL
+            for (short jj = 0; jj < stile_t::MMAFrag_t::kElemsPerFrag; jj++) {
+              if constexpr (is_bool) {
+                Stile.frag_at(i, j)[jj] =
+                    mfrag[jj] ? Stile.frag_at(i, j)[jj] : neg_inf;
+              } else {
+                Stile.frag_at(i, j)[jj] += M_LOG2E_F * selem_t(mfrag[jj]);
+              }
+            }
           }
-
-          const short kk = ik * kFragSize;
-          const short dd = id * kFragSize;
-
-          Vtile.template load<T, 1, 1, LDV_tgp, 1>(
-              &Vs[Vs_offset + kk * LDV_tgp + dd]);
-
-          if constexpr (BD >= 128) {
-            simdgroup_barrier(mem_flags::mem_none);
-          }
-
-          MMAFrag_acc_t::mma(
-              Otile.frag_at(iq, id),
-              Stile.frag_at(iq, ik),
-              Vtile.frag_at(0, 0),
-              Otile.frag_at(iq, id));
         }
       }
-    }
 
-    // Prepare for next iteration
-    loader_k.next();
-    loader_v.next();
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      // Load V blocks
+      if (!align_K && is_last_k) {
+        loader_v.load_safe(short2(BV, params->kL_rem));
+      } else {
+        loader_v.load_unsafe();
+      }
+
+      // Do softmax
+
+      // Temp variables
+      AccumType new_max[kRowsPT];
+      AccumType factor[kRowsPT];
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) {
+        new_max[i] = max_score[i];
+      }
+
+      // Row max
+      Stile.template row_reduce<MaxOp>(new_max);
+
+      if (has_block_sparse) {
+        constexpr AccumType empty_thresh =
+            Limits<AccumType>::finite_min * AccumType(0.5f);
+        AccumType safe_max[kRowsPT];
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kRowsPT; ++i) {
+          safe_max[i] = (new_max[i] > empty_thresh) ? new_max[i] : AccumType(0);
+        }
+        Stile.template row_bin_op<ExpSubOp>(safe_max);
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kRowsPT; ++i) {
+          factor[i] = (max_score[i] > empty_thresh)
+              ? fast::exp2(max_score[i] - safe_max[i])
+              : AccumType(0);
+        }
+      } else {
+        // exp(Si - rowmax(Si))
+        Stile.template row_bin_op<ExpSubOp>(new_max);
+
+        // Factor exp(rowmax(Si) - rowmax(Si-1))
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kRowsPT; ++i) {
+          factor[i] = fast::exp2(max_score[i] - new_max[i]);
+        }
+      }
+
+      // Save max for next iteration
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) {
+        max_score[i] = new_max[i];
+      }
+
+      // Row Sum
+      AccumType sum_score_tmp[kRowsPT] = {0};
+      Stile.template row_reduce<SumOp>(sum_score_tmp);
+
+      // Update norm
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) {
+        sum_score[i] = sum_score[i] * factor[i] + sum_score_tmp[i];
+      }
+
+      // Update O
+      Otile.template row_bin_op<MulOp>(factor);
+
+      // Load V into registers
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      STEEL_PRAGMA_UNROLL
+      for (short iq = 0; iq < TQ; iq++) {
+        STEEL_PRAGMA_UNROLL
+        for (short id = 0; id < TVh; id++) {
+          STEEL_PRAGMA_UNROLL
+          for (short ik = 0; ik < TK; ik++) {
+            if constexpr (BD >= 128) {
+              simdgroup_barrier(mem_flags::mem_none);
+            }
+
+            const short kk = ik * kFragSize;
+            const short dd = id * kFragSize;
+
+            Vtile.template load<T, 1, 1, LDV_tgp, 1>(
+                &Vs[Vs_offset + kk * LDV_tgp + dd]);
+
+            if constexpr (BD >= 128) {
+              simdgroup_barrier(mem_flags::mem_none);
+            }
+
+            MMAFrag_acc_t::mma(
+                Otile.frag_at(iq, id),
+                Stile.frag_at(iq, ik),
+                Vtile.frag_at(0, 0),
+                Otile.frag_at(iq, id));
+          }
+        }
+      }
+
+      // Prepare for next iteration
+      loader_k.next();
+      loader_v.next();
+    }
   }
 
   // Normalize output
-  Otile.template row_bin_op<DivOp>(sum_score);
+  if (has_block_sparse) {
+    AccumType safe_sum[kRowsPT];
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      safe_sum[i] = (sum_score[i] > AccumType(0)) ? sum_score[i] : AccumType(1);
+    }
+    Otile.template row_bin_op<DivOp>(safe_sum);
+  } else {
+    Otile.template row_bin_op<DivOp>(sum_score);
+  }
   threadgroup_barrier(mem_flags::mem_none);
 
   // Store the logsumexp for the backward pass
@@ -598,7 +707,9 @@ template <
     for (short i = 0; i < kRowsPT; ++i) {
       const short r = tm + sm + i * stile_t::kFragRows;
       if (align_Q || !is_last_q || r < params->qL_rem) {
-        lse[r] = M_LN2_F * (max_score[i] + metal::log2(sum_score[i]));
+        lse[r] = (has_block_sparse && sum_score[i] <= AccumType(0))
+            ? -INFINITY
+            : (M_LN2_F * (max_score[i] + metal::log2(sum_score[i])));
       }
     }
   }

@@ -84,7 +84,8 @@ if(MLX_METAL_JIT)
   make_jit_source(gemv)
   make_jit_source(gemv_masked)
 
-  make_jit_source(steel/attn/kernels/steel_attention)
+  make_jit_source(steel/attn/kernels/steel_attention
+                  kernels/steel/attn/params.h kernels/steel/attn/loader.h)
 
   if(MLX_METAL_VERSION GREATER_EQUAL 400
      AND MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2
@@ -103,7 +104,8 @@ if(MLX_METAL_JIT)
     make_jit_source(fp_quantized_nax kernels/quantized_utils.h kernels/fp8.h
                     kernels/fp4.h)
 
-    make_jit_source(steel/attn/kernels/steel_attention_nax)
+    make_jit_source(steel/attn/kernels/steel_attention_nax
+                    kernels/steel/attn/params.h)
     make_jit_source(gated_delta_update_nax kernels/gated_delta_nax_ops.h)
     make_jit_source(gated_delta_update_nax_vjp kernels/gated_delta_nax_ops.h)
 

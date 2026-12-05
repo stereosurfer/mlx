@@ -64,6 +64,24 @@ MLX_API array scaled_dot_product_attention(
     bool force_fused = false,
     StreamOrDevice s = {});
 
+/** Computes block-sparse multi-head attention over selected KV blocks. **/
+MLX_API array block_sparse_attention(
+    const array& queries,
+    const array& keys,
+    const array& values,
+    const array& block_indices,
+    const float scale,
+    int q_block_size = 64,
+    int kv_block_size = 64,
+    const std::optional<array>& block_counts = std::nullopt,
+    const std::optional<array>& kv_block_lengths = std::nullopt,
+    int window_size = -1,
+    const std::string& mask_mode = "",
+    std::optional<array> mask_arr = std::nullopt,
+    const std::optional<array>& sinks = std::nullopt,
+    bool force_fused = false,
+    StreamOrDevice s = {});
+
 /**
  * Updates recurrent state with the gated delta rule.
  *

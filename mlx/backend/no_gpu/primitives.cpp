@@ -54,6 +54,27 @@ bool fast::ScaledDotProductAttention::supports_bool_mask() {
   return false;
 }
 
+bool fast::BlockSparseAttention::use_fallback(
+    const array& q,
+    const array& k,
+    const array& v,
+    int q_block_size,
+    int kv_block_size,
+    bool do_causal,
+    bool has_arr_mask,
+    bool has_sinks,
+    int window_size,
+    bool is_training,
+    bool force_fused,
+    Stream s) {
+  if (force_fused) {
+    throw std::invalid_argument(
+        "[block_sparse_attention] force_fused=True but no fused "
+        "kernel is available in CPU backend.");
+  }
+  return true;
+}
+
 bool fast::GatedDeltaUpdate::use_fallback(
     int Hk,
     int Dk,
@@ -203,6 +224,7 @@ NO_GPU_MULTI(RMSNormVJP)
 NO_GPU_USE_FALLBACK(RoPE)
 NO_GPU_MULTI(ScaledDotProductAttention)
 NO_GPU_MULTI(ScaledDotProductAttentionVJP)
+NO_GPU_MULTI(BlockSparseAttention)
 NO_GPU_MULTI(GatedDeltaUpdate)
 NO_GPU_MULTI(GatedDeltaUpdateVJP)
 NO_GPU_MULTI(ConvertFP8)

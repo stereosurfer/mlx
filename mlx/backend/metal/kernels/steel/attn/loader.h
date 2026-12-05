@@ -258,6 +258,11 @@ struct BlockLoaderT {
   METAL_FUNC void next() thread {
     src += tile_stride;
   }
+
+  /* Seek to an arbitrary base pointer for block-sparse iteration */
+  METAL_FUNC void seek(const device T* src_) thread {
+    src = src_ + bi * src_ld + bj;
+  }
 };
 
 } // namespace steel

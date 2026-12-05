@@ -1931,6 +1931,449 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             )
             self.assertTrue(mx.allclose(out_bool, expected))
 
+    def _block_sparse_ref(
+        self,
+        q,
+        k,
+        v,
+        block_indices,
+        scale,
+        block_counts=None,
+        block_size=64,
+        window_size=-1,
+        mask=None,
+        sinks=None,
+    ):
+        return mx.fast.block_sparse_attention(
+            q,
+            k,
+            v,
+            block_indices,
+            scale=scale,
+            block_counts=block_counts,
+            block_size=block_size,
+            window_size=window_size,
+            mask=mask,
+            sinks=sinks,
+            stream=mx.cpu,
+        )
+
+    def test_block_sparse_attention_shapes_and_dtypes(self):
+        mx.random.seed(42)
+        cases = [
+            # (B, Hq, Hkv, qL, kL, D, Dv, block_size, dtype)
+            (1, 4, 4, 128, 256, 64, 64, 64, mx.float16),
+            (1, 4, 4, 137, 211, 96, 96, 64, mx.bfloat16),
+            (1, 4, 2, 128, 256, 96, 64, 64, mx.float16),
+            (2, 8, 2, 192, 320, 128, 128, 64, mx.float16),
+            (1, 4, 4, 192, 256, 128, 128, 32, mx.bfloat16),
+            (1, 4, 2, 192, 256, 128, 128, (64, 32), mx.float16),
+            (1, 4, 4, 256, 512, 128, 128, (128, 64), mx.float32),
+            (1, 4, 2, 128, 256, 256, 256, 64, mx.float16),
+            (1, 2, 2, 64, 128, 256, 256, 32, mx.bfloat16),
+            # Pre-NAX head dims on Apple Silicon (D=72, 80, 192)
+            (1, 4, 2, 96, 160, 72, 72, 32, mx.float16),
+            (1, 4, 4, 96, 160, 80, 80, 64, mx.float16),
+            (1, 2, 2, 96, 160, 192, 192, 32, mx.float16),
+            # Small qL <= 8 routed to full block-sparse kernel
+            (1, 4, 2, 5, 192, 128, 128, 64, mx.float16),
+        ]
+        if mx.metal.is_nax_available():
+            cases.append((1, 2, 2, 64, 128, 512, 512, 32, mx.float16))
+            cases.append((1, 2, 2, 128, 256, 512, 512, 64, mx.bfloat16))
+
+        for B, Hq, Hkv, qL, kL, D, Dv, bsz, dt in cases:
+            with self.subTest(
+                B=B, Hq=Hq, Hkv=Hkv, qL=qL, kL=kL, D=D, Dv=Dv, bsz=bsz, dt=dt
+            ):
+                q_blk, kv_blk = (bsz, bsz) if isinstance(bsz, int) else bsz
+                nq = math.ceil(qL / q_blk)
+                nk = math.ceil(kL / kv_blk)
+                k_max = min(3, nk)
+                q = mx.random.normal((B, Hq, qL, D), dtype=dt)
+                k = mx.random.normal((B, Hkv, kL, D), dtype=dt)
+                v = mx.random.normal((B, Hkv, kL, Dv), dtype=dt)
+                # Build unique unsorted block indices per (b, h, qb)
+                idx_list = []
+                for b in range(B):
+                    h_list = []
+                    for h in range(Hq):
+                        q_list = []
+                        for qb in range(nq):
+                            perm = [(qb * 3 + h + b + j * 2) % nk for j in range(k_max)]
+                            # Ensure uniqueness
+                            seen = []
+                            for p in perm:
+                                while p in seen:
+                                    p = (p + 1) % nk
+                                seen.append(p)
+                            # Reverse so indices are unsorted
+                            seen.reverse()
+                            q_list.append(seen)
+                        h_list.append(q_list)
+                    idx_list.append(h_list)
+                block_indices = mx.array(idx_list, dtype=mx.int32)
+                scale = D**-0.5
+
+                out = mx.fast.block_sparse_attention(
+                    q,
+                    k,
+                    v,
+                    block_indices,
+                    scale=scale,
+                    block_size=bsz,
+                    force_fused=(mx.default_device() == mx.gpu),
+                )
+                ref = self._block_sparse_ref(
+                    q, k, v, block_indices, scale=scale, block_size=bsz
+                )
+                tol = (
+                    2e-2 if dt == mx.bfloat16 else (5e-3 if dt == mx.float16 else 2e-3)
+                )
+                self.assertTrue(
+                    mx.allclose(out, ref, atol=tol, rtol=tol),
+                    f"max_diff={mx.abs(out - ref).max().item()}",
+                )
+
+    def test_block_sparse_dense_empty_sinks_and_broadcast(self):
+        mx.random.seed(123)
+        B, Hq, Hkv, qL, kL, D = 2, 8, 2, 256, 384, 128
+        q_blk, kv_blk = 64, 64
+        nq, nk = qL // q_blk, kL // kv_blk  # 4, 6
+        q = mx.random.normal((B, Hq, qL, D), dtype=mx.float16)
+        k = mx.random.normal((B, Hkv, kL, D), dtype=mx.float16)
+        v = mx.random.normal((B, Hkv, kL, D), dtype=mx.float16)
+        sinks = mx.random.normal((Hq,), dtype=mx.float16) * 0.5
+        scale = D**-0.5
+
+        # Mix of:
+        # qb=0: normal sparse (count=2, with -1/out-of-range sentinel in trailing slots)
+        # qb=1: empty row (count=0 -> output must be exact 0.0, no NaN!)
+        # qb=2: out-of-range indices only (count=2, indices=[-1, nk+3] -> exact 0.0!)
+        # qb=3: full dense row (count=-1 -> attends to all nk=6 blocks)
+        base_idx = [
+            [4, 1, -1, 99],
+            [0, 1, 2, 3],
+            [-1, nk + 3, -5, -1],
+            [0, 0, 0, 0],  # ignored when count == -1
+        ]
+        base_cnt = [2, 0, 2, -1]
+
+        for idx_bh, cnt_bh in [
+            ((1, 1), (1, 1)),
+            ((1, Hkv), (B, 1)),
+            ((B, Hkv), (1, Hq)),
+            ((B, Hq), (B, Hkv)),
+        ]:
+            idx = mx.broadcast_to(
+                mx.array(base_idx, dtype=mx.int32)[None, None, :, :],
+                (idx_bh[0], idx_bh[1], nq, 4),
+            )
+            cnt = mx.broadcast_to(
+                mx.array(base_cnt, dtype=mx.int32)[None, None, :],
+                (cnt_bh[0], cnt_bh[1], nq),
+            )
+            for use_sinks in (False, True):
+                with self.subTest(idx_bh=idx_bh, cnt_bh=cnt_bh, sinks=use_sinks):
+                    sk = sinks if use_sinks else None
+                    out = mx.fast.block_sparse_attention(
+                        q,
+                        k,
+                        v,
+                        idx,
+                        scale=scale,
+                        block_counts=cnt,
+                        block_size=(q_blk, kv_blk),
+                        sinks=sk,
+                        force_fused=(mx.default_device() == mx.gpu),
+                    )
+                    ref = self._block_sparse_ref(
+                        q,
+                        k,
+                        v,
+                        idx,
+                        scale=scale,
+                        block_counts=cnt,
+                        block_size=(q_blk, kv_blk),
+                        sinks=sk,
+                    )
+                    self.assertFalse(mx.any(mx.isnan(out)).item())
+                    self.assertTrue(
+                        mx.allclose(out, ref, atol=5e-3, rtol=5e-3),
+                        f"max_diff={mx.abs(out - ref).max().item()}",
+                    )
+                    # Empty rows qb=1 and qb=2 must be strictly zero
+                    self.assertTrue(
+                        mx.array_equal(
+                            out[:, :, 64:192, :],
+                            mx.zeros((B, Hq, 128, D), dtype=mx.float16),
+                        )
+                    )
+
+    def test_block_sparse_causal_window_and_fine_masks(self):
+        mx.random.seed(7)
+        B, Hq, Hkv, qL, kL, D = 1, 4, 2, 160, 224, 128
+        q_blk, kv_blk = 64, 32
+        q = mx.random.normal((B, Hq, qL, D), dtype=mx.float16)
+        k = mx.random.normal((B, Hkv, kL, D), dtype=mx.float16)
+        v = mx.random.normal((B, Hkv, kL, D), dtype=mx.float16)
+        scale = D**-0.5
+
+        # Unsorted indices including blocks above diagonal & all-masked blocks
+        idx = mx.array(
+            [
+                [6, 2, 0, 5],
+                [5, 4, 1, 0],
+                [6, 3, 2, 1],
+            ],
+            dtype=mx.int32,
+        )[None, None, :, :]
+
+        # 1. Causal + sparse (with qL < kL suffix alignment)
+        out_c = mx.fast.block_sparse_attention(
+            q,
+            k,
+            v,
+            idx,
+            scale=scale,
+            block_size=(q_blk, kv_blk),
+            mask="causal",
+            force_fused=(mx.default_device() == mx.gpu),
+        )
+        ref_c = self._block_sparse_ref(
+            q, k, v, idx, scale=scale, block_size=(q_blk, kv_blk), mask="causal"
+        )
+        self.assertTrue(mx.allclose(out_c, ref_c, atol=5e-3, rtol=5e-3))
+
+        # 2. Sliding window + causal + sparse
+        out_w = mx.fast.block_sparse_attention(
+            q,
+            k,
+            v,
+            idx,
+            scale=scale,
+            block_size=(q_blk, kv_blk),
+            mask="causal",
+            window_size=96,
+            force_fused=(mx.default_device() == mx.gpu),
+        )
+        ref_w = self._block_sparse_ref(
+            q,
+            k,
+            v,
+            idx,
+            scale=scale,
+            block_size=(q_blk, kv_blk),
+            mask="causal",
+            window_size=96,
+        )
+        self.assertTrue(mx.allclose(out_w, ref_w, atol=5e-3, rtol=5e-3))
+
+        # 3. 1D valid-key bool mask (variable-length tiled KV pattern), with
+        #    block 6 all False appearing FIRST in unsorted idx to test safe_max!
+        valid_1d = [True] * kL
+        for j in range(6 * 32, kL):
+            valid_1d[j] = False  # block 6 all False!
+        for j in range(2 * 32 + 17, 3 * 32):
+            valid_1d[j] = False  # partial vbs padding in block 2!
+        mask_1d = mx.array(valid_1d, dtype=mx.bool_)[None, None, None, :]
+        out_m = mx.fast.block_sparse_attention(
+            q,
+            k,
+            v,
+            idx,
+            scale=scale,
+            block_size=(q_blk, kv_blk),
+            mask=mask_1d,
+            force_fused=(mx.default_device() == mx.gpu),
+        )
+        ref_m = self._block_sparse_ref(
+            q, k, v, idx, scale=scale, block_size=(q_blk, kv_blk), mask=mask_1d
+        )
+        self.assertFalse(mx.any(mx.isnan(out_m)).item())
+        self.assertTrue(mx.allclose(out_m, ref_m, atol=5e-3, rtol=5e-3))
+
+        # 4. Additive float mask + sparse
+        add_mask = mx.random.normal((1, 1, qL, kL), dtype=mx.float16) * 0.25
+        out_a = mx.fast.block_sparse_attention(
+            q,
+            k,
+            v,
+            idx,
+            scale=scale,
+            block_size=(q_blk, kv_blk),
+            mask=add_mask,
+            force_fused=(mx.default_device() == mx.gpu),
+        )
+        ref_a = self._block_sparse_ref(
+            q, k, v, idx, scale=scale, block_size=(q_blk, kv_blk), mask=add_mask
+        )
+        self.assertTrue(mx.allclose(out_a, ref_a, atol=5e-3, rtol=5e-3))
+
+    def test_block_sparse_grad_and_errors(self):
+        mx.random.seed(99)
+        q = mx.random.normal((1, 2, 64, 64), dtype=mx.float32)
+        k = mx.random.normal((1, 2, 128, 64), dtype=mx.float32)
+        v = mx.random.normal((1, 2, 128, 64), dtype=mx.float32)
+        idx = mx.array([[[[1]]]], dtype=mx.int32)  # attend only to keys [64:128]
+        scale = 64**-0.5
+
+        def loss_sparse(q_, k_, v_):
+            return mx.fast.block_sparse_attention(
+                q_, k_, v_, idx, scale=scale, block_size=64
+            ).sum()
+
+        def loss_dense(q_, k_, v_):
+            m = mx.concatenate(
+                [
+                    mx.zeros((1, 1, 64, 64), dtype=mx.bool_),
+                    mx.ones((1, 1, 64, 64), dtype=mx.bool_),
+                ],
+                axis=-1,
+            )
+            return mlx_ref_attn(q_, k_, v_, scale=scale, mask=m).sum()
+
+        gs = mx.grad(loss_sparse, argnums=(0, 1, 2))(q, k, v)
+        gd = mx.grad(loss_dense, argnums=(0, 1, 2))(q, k, v)
+        for a, b in zip(gs, gd):
+            self.assertTrue(mx.allclose(a, b, atol=1e-4, rtol=1e-4))
+
+        # Validation errors
+        with self.assertRaises(ValueError):
+            mx.fast.block_sparse_attention(q, k, v, idx, scale=scale, block_size=48)
+        with self.assertRaises(ValueError):
+            mx.fast.block_sparse_attention(
+                q, k, v, idx.astype(mx.float32), scale=scale, block_size=64
+            )
+        with self.assertRaises(ValueError):
+            mx.fast.block_sparse_attention(
+                q,
+                k,
+                v,
+                idx,
+                scale=scale,
+                block_size=64,
+                force_fused=True,
+                stream=mx.cpu,
+            )
+        with self.assertRaises(ValueError):
+            mx.fast.block_sparse_attention(
+                q,
+                k,
+                v,
+                idx,
+                scale=scale,
+                block_size=64,
+                kv_block_lengths=mx.array(
+                    [64], dtype=mx.int32
+                ),  # wrong length (needs 2)
+            )
+        with self.assertRaises(ValueError):
+            mx.fast.block_sparse_attention(
+                q,
+                k,
+                v,
+                idx,
+                scale=scale,
+                block_size=64,
+                kv_block_lengths=mx.array([64.0, 32.0], dtype=mx.float32),
+            )
+
+    def test_block_sparse_kv_block_lengths(self):
+        mx.random.seed(123)
+        # Cover NAX (D=128), NAX dsplit (D=256), and pre-NAX (D=72),
+        # plus dense prefix rows (cnt=-1), empty blocks (len=0), partial < BK,
+        # partial > BK, full blocks, and CPU fallback parity.
+        for D, q_blk, kv_blk, dtype in [
+            (128, 64, 128, mx.bfloat16),
+            (128, 32, 128, mx.float16),
+            (256, 64, 128, mx.float16),
+            (72, 64, 64, mx.float16),
+        ]:
+            B, Hq, Hkv = 1, 4, 2
+            nk = 6
+            kL = nk * kv_blk
+            nq = 4
+            qL = nq * q_blk
+            q = mx.random.normal((B, Hq, qL, D), dtype=dtype)
+            k = mx.random.normal((B, Hkv, kL, D), dtype=dtype)
+            v = mx.random.normal((B, Hkv, kL, D), dtype=dtype)
+            scale = D**-0.5
+
+            if kv_blk == 128:
+                lens_list = [128, 27, 0, 72, 96, 48]
+            else:
+                lens_list = [64, 19, 0, 32, 51, 13]
+            kv_lens = mx.array(lens_list, dtype=mx.int32)
+            idx = mx.array(
+                [
+                    [0, 1, 2, 3],
+                    [2, 5, 1, 0],
+                    [2, 2, 2, 2],  # all selected blocks have length 0 -> zero output!
+                    [4, 3, 5, 1],
+                ],
+                dtype=mx.int32,
+            )[None, None, :, :]
+            # qb=0 dense (-1), qb=1 count=3, qb=2 len=0 block, qb=3 empty (0)
+            cnt = mx.array([-1, 3, 1, 0], dtype=mx.int32)[None, None, :]
+
+            # Build equivalent 1D bool mask for exact reference comparison
+            valid_1d = []
+            for length in lens_list:
+                valid_1d.extend([True] * length + [False] * (kv_blk - length))
+            mask_1d = mx.array(valid_1d, dtype=mx.bool_)[None, None, None, :]
+
+            with self.subTest(D=D, q_blk=q_blk, kv_blk=kv_blk, dtype=dtype):
+                out_gpu = mx.fast.block_sparse_attention(
+                    q,
+                    k,
+                    v,
+                    idx,
+                    scale=scale,
+                    block_counts=cnt,
+                    kv_block_lengths=kv_lens,
+                    block_size=(q_blk, kv_blk),
+                    force_fused=(mx.default_device() == mx.gpu),
+                )
+                out_cpu = mx.fast.block_sparse_attention(
+                    q,
+                    k,
+                    v,
+                    idx,
+                    scale=scale,
+                    block_counts=cnt,
+                    kv_block_lengths=kv_lens,
+                    block_size=(q_blk, kv_blk),
+                    stream=mx.cpu,
+                )
+                ref = self._block_sparse_ref(
+                    q,
+                    k,
+                    v,
+                    idx,
+                    scale=scale,
+                    block_counts=cnt,
+                    block_size=(q_blk, kv_blk),
+                    mask=mask_1d,
+                )
+                tol = 2e-2 if dtype == mx.bfloat16 else 5e-3
+                self.assertFalse(mx.any(mx.isnan(out_gpu)).item())
+                self.assertTrue(
+                    mx.allclose(out_gpu, ref, atol=tol, rtol=tol),
+                    f"gpu max_diff={mx.abs(out_gpu - ref).max().item()}",
+                )
+                self.assertTrue(
+                    mx.allclose(out_cpu, ref, atol=tol, rtol=tol),
+                    f"cpu max_diff={mx.abs(out_cpu - ref).max().item()}",
+                )
+                # qb=2 (only zero-len block) and qb=3 (count=0) must be strictly zero
+                self.assertTrue(
+                    mx.array_equal(
+                        out_gpu[:, :, 2 * q_blk :, :],
+                        mx.zeros((B, Hq, 2 * q_blk, D), dtype=dtype),
+                    )
+                )
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()

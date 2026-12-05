@@ -236,6 +236,14 @@ void sdpa_full_self_attention_blocked(
   compute_encoder.add_temporary(std::move(out_buffer));
 }
 
+struct BlockSparseArgs {
+  const array* block_indices = nullptr;
+  const array* block_counts = nullptr;
+  const array* kv_block_lengths = nullptr;
+  int q_block_size = 0;
+  int kv_block_size = 0;
+};
+
 void sdpa_full_self_attention_nax(
     const Stream& s,
     metal::Device& d,
@@ -248,16 +256,24 @@ void sdpa_full_self_attention_nax(
     int window_size_,
     const std::optional<array>& mask,
     const std::optional<array>& sinks,
-    array* lse) {
+    array* lse,
+    const BlockSparseArgs& sparse = {}) {
   using namespace mlx::steel;
+
+  const bool has_block_sparse = (sparse.block_indices != nullptr);
+  const bool has_block_counts =
+      has_block_sparse && (sparse.block_counts != nullptr);
+  const bool has_kv_block_lengths =
+      has_block_sparse && (sparse.kv_block_lengths != nullptr);
 
   int bd = q.shape(-1);
   int bv = v.shape(-1);
-  int bq = bd == 512 ? 32 : 64;
+  bool split_d = (bd == 256 || bd == 512);
+  int bq =
+      (bd == 512 || (has_block_sparse && sparse.q_block_size == 32)) ? 32 : 64;
   int bk = 32;
 
-  bool split_d = (bd == 256 || bd == 512);
-  int wm = bd == 512 ? 2 : 4;
+  int wm = (bq == 32) ? 2 : 4;
   int wn = split_d ? bd / 128 : 1;
   int B = q.shape(0);
   int H = q.shape(1);
@@ -290,7 +306,8 @@ void sdpa_full_self_attention_nax(
         (rows - 1) * st[2] + kv.shape(3);
     return kv.offset() + end * itemsize <= int64_t(kv.buffer_size());
   };
-  if (split_d && do_causal_ && !mask.has_value() && (kL % bk)) {
+  if (!has_block_sparse && split_d && do_causal_ && !mask.has_value() &&
+      (kL % bk)) {
     int kLp = bk * ((kL + bk - 1) / bk);
     if (has_backing_rows(k, kLp) && has_backing_rows(v, kLp)) {
       kL = kLp;
@@ -312,7 +329,10 @@ void sdpa_full_self_attention_nax(
       {&do_causal, MTL::DataType::DataTypeBool, 301},
       {&has_sinks, MTL::DataType::DataTypeBool, 302},
       {&save_lse, MTL::DataType::DataTypeBool, 303},
-      {&window_size, MTL::DataType::DataTypeInt, 304}};
+      {&window_size, MTL::DataType::DataTypeInt, 304},
+      {&has_block_sparse, MTL::DataType::DataTypeBool, 305},
+      {&has_block_counts, MTL::DataType::DataTypeBool, 306},
+      {&has_kv_block_lengths, MTL::DataType::DataTypeBool, 307}};
 
   std::string base_name;
   concatenate(
@@ -352,6 +372,14 @@ void sdpa_full_self_attention_nax(
       (save_lse ? 't' : 'n'),
       "_window_",
       (window_size > 0 ? std::to_string(window_size) : "n"));
+  if (has_block_sparse) {
+    concatenate(
+        hash_name,
+        "_bs_t_bc_",
+        (has_block_counts ? 't' : 'n'),
+        "_kvl_",
+        (has_kv_block_lengths ? 't' : 'n'));
+  }
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
@@ -425,6 +453,40 @@ void sdpa_full_self_attention_nax(
   if (save_lse) {
     compute_encoder.set_output_array(*lse, 8);
   }
+  if (has_block_sparse) {
+    const auto& idx = *sparse.block_indices;
+    int idx_head_div = (idx.shape(1) == 1) ? H : (H / idx.shape(1));
+    int cnt_head_div = 1;
+    int64_t cnt_s0 = 0;
+    int64_t cnt_s1 = 0;
+    if (has_block_counts) {
+      const auto& cnt = *sparse.block_counts;
+      cnt_head_div = (cnt.shape(1) == 1) ? H : (H / cnt.shape(1));
+      cnt_s0 = (cnt.shape(0) == 1) ? 0 : cnt.strides(0);
+      cnt_s1 = (cnt.shape(1) == 1) ? 0 : cnt.strides(1);
+    }
+    AttnBlockSparseParams sp_params{
+        /* int q_block_size = */ sparse.q_block_size,
+        /* int kv_block_size = */ sparse.kv_block_size,
+        /* int NK_blk = */ (kL + sparse.kv_block_size - 1) /
+            sparse.kv_block_size,
+        /* int k_max = */ idx.shape(3),
+        /* int idx_head_div = */ idx_head_div,
+        /* int cnt_head_div = */ cnt_head_div,
+        /* int64_t idx_strides[3] = */
+        {(idx.shape(0) == 1) ? 0 : idx.strides(0),
+         (idx.shape(1) == 1) ? 0 : idx.strides(1),
+         idx.strides(2)},
+        /* int64_t cnt_strides[2] = */ {cnt_s0, cnt_s1}};
+    compute_encoder.set_bytes(sp_params, 9);
+    compute_encoder.set_input_array(idx, 10);
+    if (has_block_counts) {
+      compute_encoder.set_input_array(*sparse.block_counts, 11);
+    }
+    if (has_kv_block_lengths) {
+      compute_encoder.set_input_array(*sparse.kv_block_lengths, 12);
+    }
+  }
 
   MTL::Size grid_dims = MTL::Size(NQ, H, B);
   MTL::Size group_dims = MTL::Size(32, wm, wn);
@@ -445,11 +507,18 @@ void sdpa_full_self_attention_metal(
     int window_size_,
     const std::optional<array>& mask,
     const std::optional<array>& sinks,
-    array* lse /* = nullptr */) {
+    array* lse /* = nullptr */,
+    const BlockSparseArgs& sparse = {}) {
   int D = q.shape(3);
 
   int qL = q.shape(2);
   int kL = k.shape(2);
+  const bool has_block_sparse = (sparse.block_indices != nullptr);
+  const bool has_block_counts =
+      has_block_sparse && (sparse.block_counts != nullptr);
+  const bool has_kv_block_lengths =
+      has_block_sparse && (sparse.kv_block_lengths != nullptr);
+
   if (metal::is_nax_available() &&
       (D == 64 || D == 96 || D == 128 || D == 256 || D == 512) &&
       (env::enable_tf32() || q.dtype() != float32)) {
@@ -465,7 +534,8 @@ void sdpa_full_self_attention_metal(
         /* int window_size_ = */ window_size_,
         /* const std::optional<array>& mask = */ mask,
         /* const std::optional<array>& sinks = */ sinks,
-        /* array* lse = */ lse);
+        /* array* lse = */ lse,
+        /* const BlockSparseArgs& sparse = */ sparse);
   }
 
   // Pad head dims 72 and 80 to 96 to reach the NAX kernel. The added lanes
@@ -474,7 +544,8 @@ void sdpa_full_self_attention_metal(
   // amortize the padding and output copy. The override is read per call.
   //
   // Skipped when the logsumexp is needed
-  bool pad_default = qL >= 512 && kL >= 512 && !do_causal_ && !mask && !sinks;
+  bool pad_default = !has_block_sparse && qL >= 512 && kL >= 512 &&
+      !do_causal_ && !mask && !sinks;
   if ((D == 72 || D == 80) && lse == nullptr && metal::is_nax_available() &&
       (q.dtype() == float16 || q.dtype() == bfloat16) &&
       config::get("MLX_SDPA_PAD_HEAD_DIM", pad_default ? 1 : 0) == 1) {
@@ -573,7 +644,10 @@ void sdpa_full_self_attention_metal(
       {&do_causal, MTL::DataType::DataTypeBool, 301},
       {&has_sinks, MTL::DataType::DataTypeBool, 302},
       {&save_lse, MTL::DataType::DataTypeBool, 303},
-      {&window_size, MTL::DataType::DataTypeInt, 304}};
+      {&window_size, MTL::DataType::DataTypeInt, 304},
+      {&has_block_sparse, MTL::DataType::DataTypeBool, 305},
+      {&has_block_counts, MTL::DataType::DataTypeBool, 306},
+      {&has_kv_block_lengths, MTL::DataType::DataTypeBool, 307}};
 
   std::string base_name;
   concatenate(
@@ -613,6 +687,14 @@ void sdpa_full_self_attention_metal(
       (save_lse ? 't' : 'n'),
       "_window_",
       ((window_size > 0) ? std::to_string(window_size) : "n"));
+  if (has_block_sparse) {
+    concatenate(
+        hash_name,
+        "_bs_t_bc_",
+        (has_block_counts ? 't' : 'n'),
+        "_kvl_",
+        (has_kv_block_lengths ? 't' : 'n'));
+  }
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
@@ -684,6 +766,40 @@ void sdpa_full_self_attention_metal(
   }
   if (save_lse) {
     compute_encoder.set_output_array(*lse, 8);
+  }
+  if (has_block_sparse) {
+    const auto& idx = *sparse.block_indices;
+    int idx_head_div = (idx.shape(1) == 1) ? H : (H / idx.shape(1));
+    int cnt_head_div = 1;
+    int64_t cnt_s0 = 0;
+    int64_t cnt_s1 = 0;
+    if (has_block_counts) {
+      const auto& cnt = *sparse.block_counts;
+      cnt_head_div = (cnt.shape(1) == 1) ? H : (H / cnt.shape(1));
+      cnt_s0 = (cnt.shape(0) == 1) ? 0 : cnt.strides(0);
+      cnt_s1 = (cnt.shape(1) == 1) ? 0 : cnt.strides(1);
+    }
+    AttnBlockSparseParams sp_params{
+        /* int q_block_size = */ sparse.q_block_size,
+        /* int kv_block_size = */ sparse.kv_block_size,
+        /* int NK_blk = */ (kL + sparse.kv_block_size - 1) /
+            sparse.kv_block_size,
+        /* int k_max = */ idx.shape(3),
+        /* int idx_head_div = */ idx_head_div,
+        /* int cnt_head_div = */ cnt_head_div,
+        /* int64_t idx_strides[3] = */
+        {(idx.shape(0) == 1) ? 0 : idx.strides(0),
+         (idx.shape(1) == 1) ? 0 : idx.strides(1),
+         idx.strides(2)},
+        /* int64_t cnt_strides[2] = */ {cnt_s0, cnt_s1}};
+    compute_encoder.set_bytes(sp_params, 9);
+    compute_encoder.set_input_array(idx, 10);
+    if (has_block_counts) {
+      compute_encoder.set_input_array(*sparse.block_counts, 11);
+    }
+    if (has_kv_block_lengths) {
+      compute_encoder.set_input_array(*sparse.kv_block_lengths, 12);
+    }
   }
 
   MTL::Size grid_dims = MTL::Size(NQ, H, B);
@@ -2107,6 +2223,168 @@ void ScaledDotProductAttentionVJP::eval_gpu(
 
   sdpa_vjp_blocked(
       s, d, q, k, v, odo, lse, cot_o, dq, dk, dv, scale_, do_causal_);
+}
+
+bool BlockSparseAttention::use_fallback(
+    const array& q,
+    const array& k,
+    const array& v,
+    int q_block_size,
+    int kv_block_size,
+    bool do_causal,
+    bool has_arr_mask,
+    bool has_sinks,
+    int window_size,
+    bool is_training,
+    bool force_fused,
+    Stream s) {
+  auto fail_or_fallback = [force_fused](const std::string& reason) {
+    if (force_fused) {
+      std::ostringstream msg;
+      msg << "[block_sparse_attention] force_fused=True but no fused kernel "
+             "is available: "
+          << reason;
+      throw std::invalid_argument(msg.str());
+    }
+    return true;
+  };
+  if (s.device != Device::gpu) {
+    return fail_or_fallback("the fused kernels require a GPU (Metal) stream.");
+  }
+  if (is_training) {
+    return fail_or_fallback(
+        "fused backward pass for block_sparse_attention is not yet "
+        "implemented.");
+  }
+  if (q_block_size <= 0 || q_block_size % 32 != 0 || kv_block_size <= 0 ||
+      kv_block_size % 32 != 0) {
+    return fail_or_fallback(
+        "q_block_size and kv_block_size must be positive multiples of 32.");
+  }
+  const int qD = q.shape(-1);
+  const int vD = v.shape(-1);
+  const bool nax_ok =
+      metal::is_nax_available() && (env::enable_tf32() || q.dtype() != float32);
+  const bool asymmetric = (qD == 96 && vD == 64);
+  const bool supported_head_dim = asymmetric ||
+      (qD == vD &&
+       (qD == 64 || qD == 72 || qD == 80 || qD == 96 || qD == 128 ||
+        qD == 192 || qD == 256 || (qD == 512 && nax_ok)));
+  if (!supported_head_dim) {
+    std::ostringstream msg;
+    msg << "unsupported head dims (" << qD << ", " << vD << ").";
+    return fail_or_fallback(msg.str());
+  }
+  // NAX non-512 uses BQ=64 unless q_block_size==32; validate divisibility.
+  const bool will_use_nax =
+      nax_ok && (qD == 64 || qD == 96 || qD == 128 || qD == 256 || qD == 512);
+  if (will_use_nax && qD != 512 && q_block_size != 32 &&
+      (q_block_size % 64) != 0) {
+    return fail_or_fallback(
+        "NAX block_sparse_attention requires q_block_size == 32 or a multiple "
+        "of 64.");
+  }
+  if ((do_causal || window_size > 0) && q.shape(2) > k.shape(2)) {
+    return fail_or_fallback(
+        "causal or windowed block_sparse_attention requires qL <= kL.");
+  }
+  (void)has_arr_mask;
+  (void)has_sinks;
+  return false;
+}
+
+void BlockSparseAttention::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  auto& s = stream();
+  auto& d = metal::device(s.device);
+
+  auto& q_pre = inputs[0];
+  auto& k_pre = inputs[1];
+  auto& v_pre = inputs[2];
+  auto& idx_pre = inputs[3];
+  auto& o = outputs[0];
+
+  if (o.size() == 0) {
+    o.set_data(allocator::malloc(o.nbytes()));
+    return;
+  }
+  if (k_pre.shape(2) == 0) {
+    array zero(0, o.dtype());
+    fill_gpu(zero, o, s);
+    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    return;
+  }
+
+  std::vector<array> copies;
+  copies.reserve(inputs.size());
+  auto copy_unless = [&copies, &s](
+                         auto predicate, const array& arr) -> const array& {
+    if (!predicate(arr)) {
+      array arr_copy = contiguous_copy_gpu(arr, s);
+      copies.push_back(std::move(arr_copy));
+      return copies.back();
+    } else {
+      return arr;
+    }
+  };
+  auto is_matrix_contiguous = [](const array& arr) {
+    return arr.strides(-1) == 1;
+  };
+
+  const auto& q = copy_unless(is_matrix_contiguous, q_pre);
+  const auto& k = copy_unless(is_matrix_contiguous, k_pre);
+  const auto& v = copy_unless(is_matrix_contiguous, v_pre);
+  const auto& idx = copy_unless(is_matrix_contiguous, idx_pre);
+
+  int arg_i = 4;
+  const array* cnt_ptr = nullptr;
+  if (has_block_counts_) {
+    cnt_ptr = &copy_unless(is_matrix_contiguous, inputs[arg_i++]);
+  }
+  const array* kvl_ptr = nullptr;
+  if (has_kv_block_lengths_) {
+    kvl_ptr = &copy_unless(is_matrix_contiguous, inputs[arg_i++]);
+  }
+  std::optional<array> mask = std::nullopt;
+  if (has_arr_mask_) {
+    mask = copy_unless(is_matrix_contiguous, inputs[arg_i++]);
+  }
+  std::optional<array> sinks = std::nullopt;
+  if (has_sinks_) {
+    sinks = copy_unless(is_matrix_contiguous, inputs[arg_i++]);
+  }
+
+  // Transposed [B, L, H, D] layout matching sdpa_full_self_attention_metal
+  int64_t str_oD = 1;
+  int64_t str_oH = o.shape(3);
+  int64_t str_oL = o.shape(1) * str_oH;
+  int64_t str_oB = o.shape(2) * str_oL;
+  size_t data_size = o.shape(0) * str_oB;
+  array::Flags flags{1, 0, 0};
+  o.set_data(
+      allocator::malloc(o.nbytes()),
+      data_size,
+      {str_oB, str_oH, str_oL, str_oD},
+      flags);
+
+  BlockSparseArgs sparse{&idx, cnt_ptr, kvl_ptr, q_block_size_, kv_block_size_};
+  sdpa_full_self_attention_metal(
+      s,
+      d,
+      q,
+      k,
+      v,
+      scale_,
+      o,
+      do_causal_,
+      window_size_,
+      mask,
+      sinks,
+      nullptr,
+      sparse);
+
+  metal::get_command_encoder(s).add_temporaries(std::move(copies));
 }
 
 } // namespace mlx::core::fast

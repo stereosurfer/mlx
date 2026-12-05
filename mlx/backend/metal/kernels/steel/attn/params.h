@@ -40,5 +40,18 @@ struct AttnMaskParams {
   int64_t M_strides[3]; ///< Mask  strides (B, H, qL, kL = 1)
 };
 
+struct AttnBlockSparseParams {
+  int q_block_size; ///< Logical query block size (multiple of BQ)
+  int kv_block_size; ///< Logical KV block size (multiple of BK)
+  int NK_blk; ///< ceil(kL / kv_block_size)
+  int k_max; ///< block_indices.shape(-1)
+  int idx_head_div; ///< 1 (per-Q-head), gqa_factor (per-KV-head), or H (shared)
+  int cnt_head_div; ///< 1 (per-Q-head), gqa_factor (per-KV-head), or H (shared)
+  int64_t
+      idx_strides[3]; ///< block_indices strides (B, H, NQ_blk), inner stride 1
+  int64_t
+      cnt_strides[2]; ///< block_counts  strides (B, H), inner NQ_blk stride 1
+};
+
 } // namespace steel
 } // namespace mlx

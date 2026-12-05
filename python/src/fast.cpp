@@ -403,6 +403,137 @@ void init_fast(nb::module_& parent_module) {
       )pbdoc");
 
   m.def(
+      "block_sparse_attention",
+      [](const mx::array& queries,
+         const mx::array& keys,
+         const mx::array& values,
+         const mx::array& block_indices,
+         const float scale,
+         const std::optional<mx::array>& block_counts,
+         const std::optional<mx::array>& kv_block_lengths,
+         const std::variant<int, std::pair<int, int>>& block_size,
+         int window_size,
+         const std::variant<std::monostate, std::string, mx::array>& mask,
+         const std::optional<mx::array>& sinks,
+         bool force_fused,
+         mx::StreamOrDevice s) {
+        int q_blk = 64;
+        int kv_blk = 64;
+        if (std::holds_alternative<int>(block_size)) {
+          q_blk = kv_blk = std::get<int>(block_size);
+        } else {
+          auto p = std::get<std::pair<int, int>>(block_size);
+          q_blk = p.first;
+          kv_blk = p.second;
+        }
+        bool has_mask = !std::holds_alternative<std::monostate>(mask);
+        bool has_str_mask =
+            has_mask && std::holds_alternative<std::string>(mask);
+        if (has_str_mask) {
+          auto mask_str = std::get<std::string>(mask);
+          if (mask_str != "causal") {
+            std::ostringstream msg;
+            msg << "[block_sparse_attention] invalid mask option '" << mask_str
+                << "'. Must be 'causal', or an array.";
+            throw std::invalid_argument(msg.str());
+          }
+          return mx::fast::block_sparse_attention(
+              queries,
+              keys,
+              values,
+              block_indices,
+              scale,
+              q_blk,
+              kv_blk,
+              block_counts,
+              kv_block_lengths,
+              window_size,
+              mask_str,
+              std::nullopt,
+              sinks,
+              force_fused,
+              s);
+        } else if (has_mask) {
+          return mx::fast::block_sparse_attention(
+              queries,
+              keys,
+              values,
+              block_indices,
+              scale,
+              q_blk,
+              kv_blk,
+              block_counts,
+              kv_block_lengths,
+              window_size,
+              "",
+              std::get<mx::array>(mask),
+              sinks,
+              force_fused,
+              s);
+        } else {
+          return mx::fast::block_sparse_attention(
+              queries,
+              keys,
+              values,
+              block_indices,
+              scale,
+              q_blk,
+              kv_blk,
+              block_counts,
+              kv_block_lengths,
+              window_size,
+              "",
+              std::nullopt,
+              sinks,
+              force_fused,
+              s);
+        }
+      },
+      "q"_a,
+      "k"_a,
+      "v"_a,
+      "block_indices"_a,
+      nb::kw_only(),
+      "scale"_a,
+      "block_counts"_a = nb::none(),
+      "kv_block_lengths"_a = nb::none(),
+      "block_size"_a = 64,
+      "window_size"_a = -1,
+      "mask"_a = nb::none(),
+      "sinks"_a = nb::none(),
+      "force_fused"_a = false,
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def block_sparse_attention(q: array, k: array, v: array, block_indices: array, *, scale: float, block_counts: array | None = None, kv_block_lengths: array | None = None, block_size: int | tuple[int, int] = 64, window_size: int = -1, mask: None | str | array = None, sinks: array | None = None, force_fused: bool = False, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Block-sparse scaled dot-product attention over selected KV blocks.
+
+        Args:
+            q (array): Queries with shape ``[B, N_q, T_q, D]``.
+            k (array): Keys with shape ``[B, N_kv, T_kv, D]``.
+            v (array): Values with shape ``[B, N_kv, T_kv, D_v]``.
+            block_indices (array): Integer KV block indices with shape
+               ``[B_m, H_m, ceil(T_q / q_block_size), K_max]``, where
+               ``B_m in {1, B}`` and ``H_m in {1, N_kv, N_q}``. Entries outside
+               ``[0, ceil(T_kv / kv_block_size))`` are skipped.
+            scale (float): Query scale (typically ``D ** -0.5``).
+            block_counts (array, optional): Optional integer per-query-block
+               counts with shape ``[B_c, H_c, ceil(T_q / q_block_size)]``.
+               Negative values denote a full dense query row attending to all
+               KV blocks ``0 .. NK_blk - 1`` without reading ``block_indices``.
+            block_size (int or tuple[int, int], optional): Block size ``q_blk``
+               and ``kv_blk`` (each a positive multiple of 32). Default: ``64``.
+            window_size (int, optional): Sliding window size or ``-1``.
+            mask (str or array, optional): Optional ``"causal"`` or fine-grained
+               boolean/additive mask broadcastable to ``[B, N_q, T_q, T_kv]``.
+            sinks (array, optional): Optional 1D attention sinks ``[N_q]``.
+            force_fused (bool, optional): Raise if no fused Metal kernel applies.
+
+        Returns:
+            array: Attention output with shape ``[B, N_q, T_q, D_v]``.
+      )pbdoc");
+
+  m.def(
       "gated_delta_update",
       &mlx::core::fast::gated_delta_update,
       "q"_a,
